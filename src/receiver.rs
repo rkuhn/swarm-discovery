@@ -72,9 +72,26 @@ fn handle_msg(buf: &[u8], service_name: &Name, addr: IpAddr) -> Option<MdnsMsg> 
 
     let local = Name::from_str("local.").unwrap();
 
+    // Standard DNS-SD responders (Bonjour/mDNSResponder, Avahi, NSD) may place
+    // SRV/TXT/A/AAAA records in the additional section when answering a PTR
+    // query, or in answers when announcing. Read both sections.
+    // A PTR with TTL 0 is an RFC 6762 goodbye: skip refreshing that instance
+    // from other records in the same packet so it expires naturally.
+    let records = || packet.answers.iter().chain(packet.additionals.iter());
+    let leaving: Vec<Name> = records()
+        .filter(|r| r.ttl == 0 && r.name == *service_name)
+        .filter_map(|r| match &r.data {
+            RData::PTR(ptr) => Some(ptr.0.clone()),
+            _ => None,
+        })
+        .collect();
+
     let mut peer_ports: BTreeMap<Name, Vec<(u16, String)>> = BTreeMap::new();
     let mut peer_txt: BTreeMap<String, TxtData> = BTreeMap::new();
-    for response in &packet.answers {
+    for response in records() {
+        if leaving.contains(&response.name) {
+            continue;
+        }
         if response.dns_class != DNSClass::IN {
             tracing::trace!(
                 "received mDNS response with wrong class {:?}",
@@ -130,7 +147,7 @@ fn handle_msg(buf: &[u8], service_name: &Name, addr: IpAddr) -> Option<MdnsMsg> 
     }
 
     let mut peer_addrs: BTreeMap<String, Vec<(IpAddr, u16)>> = BTreeMap::new();
-    for additional in &packet.additionals {
+    for additional in records() {
         if additional.dns_class != DNSClass::IN {
             tracing::trace!(
                 "received mDNS additional with wrong class {:?}",
@@ -176,4 +193,98 @@ fn handle_msg(buf: &[u8], service_name: &Name, addr: IpAddr) -> Option<MdnsMsg> 
         ret.insert(peer_id, peer);
     }
     Some(MdnsMsg::Response(ret))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::handle_msg;
+    use crate::sender::MdnsMsg;
+    use hickory_proto::{
+        op::{Message, MessageType, OpCode},
+        rr::{
+            rdata::{self, TXT},
+            Name, RData, Record,
+        },
+        serialize::binary::BinEncodable,
+    };
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        str::FromStr,
+    };
+
+    fn cache_flush_record(mut record: Record) -> Record {
+        record.mdns_cache_flush = true;
+        record
+    }
+
+    #[test]
+    fn parses_dns_sd_response_with_cache_flush_and_additionals() {
+        let service_name = Name::from_str("_swarm._udp.local.").unwrap();
+        let instance_name = Name::from_str("peer-a._swarm._udp.local.").unwrap();
+        let host_name = Name::from_str("peer-a-4242.local.").unwrap();
+        let ip = Ipv4Addr::new(192, 168, 1, 10);
+
+        let mut msg = Message::new(0, MessageType::Response, OpCode::Query);
+        msg.add_answer(Record::from_rdata(
+            service_name.clone(),
+            120,
+            RData::PTR(rdata::PTR(instance_name.clone())),
+        ));
+        msg.add_additional(cache_flush_record(Record::from_rdata(
+            instance_name.clone(),
+            120,
+            RData::SRV(rdata::SRV::new(0, 0, 4242, host_name.clone())),
+        )));
+        msg.add_additional(cache_flush_record(Record::from_rdata(
+            instance_name,
+            120,
+            RData::TXT(TXT::try_new([b"k=v".as_slice()].into_iter()).unwrap()),
+        )));
+        msg.add_additional(cache_flush_record(Record::from_rdata(
+            host_name,
+            120,
+            RData::A(rdata::A::from(ip)),
+        )));
+
+        let bytes = msg.to_bytes().unwrap();
+        let Some(MdnsMsg::Response(peers)) = handle_msg(&bytes, &service_name, IpAddr::V4(ip))
+        else {
+            panic!("expected MdnsMsg::Response");
+        };
+        let peer = peers.get("peer-a").expect("peer-a should be parsed");
+        assert_eq!(peer.addrs, vec![(IpAddr::V4(ip), 4242)]);
+        assert_eq!(peer.txt.get("k"), Some(&Some("v".to_string())));
+    }
+
+    #[test]
+    fn skips_peer_with_ptr_goodbye_ttl_zero() {
+        let service_name = Name::from_str("_swarm._udp.local.").unwrap();
+        let instance_name = Name::from_str("peer-bye._swarm._udp.local.").unwrap();
+        let host_name = Name::from_str("peer-bye-4242.local.").unwrap();
+        let ip = Ipv4Addr::new(192, 168, 1, 11);
+
+        let mut msg = Message::new(0, MessageType::Response, OpCode::Query);
+        msg.add_answer(Record::from_rdata(
+            service_name.clone(),
+            0,
+            RData::PTR(rdata::PTR(instance_name.clone())),
+        ));
+        msg.add_additional(cache_flush_record(Record::from_rdata(
+            instance_name,
+            120,
+            RData::SRV(rdata::SRV::new(0, 0, 4242, host_name.clone())),
+        )));
+        msg.add_additional(cache_flush_record(Record::from_rdata(
+            host_name,
+            120,
+            RData::A(rdata::A::from(ip)),
+        )));
+
+        let bytes = msg.to_bytes().unwrap();
+        let Some(MdnsMsg::Response(peers)) = handle_msg(&bytes, &service_name, IpAddr::V4(ip))
+        else {
+            panic!("expected MdnsMsg::Response");
+        };
+        assert!(!peers.contains_key("peer-bye"));
+    }
 }

@@ -179,6 +179,11 @@ fn make_query(service_name: &Name) -> Message {
     msg
 }
 
+fn unique_record(mut record: Record) -> Record {
+    record.mdns_cache_flush = true;
+    record
+}
+
 fn make_response(discoverer: &Discoverer, service_name: &Name) -> Option<Message> {
     if let Some(peer) = discoverer.peers.get(&discoverer.peer_id) {
         let mut msg = Message::new(0, MessageType::Response, OpCode::Query);
@@ -188,6 +193,11 @@ fn make_response(discoverer: &Discoverer, service_name: &Name) -> Option<Message
             .expect("PeerId was checked in spawn()")
             .append_domain(service_name)
             .expect("was checked in spawn()");
+
+        let mut srv_map = BTreeMap::new();
+        for (ip, port) in &peer.addrs {
+            srv_map.entry(*port).or_insert_with(Vec::new).push(*ip);
+        }
 
         // a standard DNS-SD/RFC 6763 service-type enumeration needs a PTR
         // record under the plain service type (e.g. `_foo._udp.local.`)
@@ -200,40 +210,37 @@ fn make_response(discoverer: &Discoverer, service_name: &Name) -> Option<Message
         // crate, even though its own receiver (which matches SRV/TXT
         // records directly, with no PTR dependency) discovers peers using
         // this same crate just fine.
-        msg.add_answer(Record::from_rdata(
-            service_name.clone(),
-            ANNOUNCE_TTL_SECS,
-            RData::PTR(rdata::PTR(my_srv_name.clone())),
-        ));
-
-        let mut srv_map = BTreeMap::new();
-        for (ip, port) in &peer.addrs {
-            srv_map.entry(*port).or_insert_with(Vec::new).push(*ip);
+        if !srv_map.is_empty() {
+            msg.add_answer(Record::from_rdata(
+                service_name.clone(),
+                ANNOUNCE_TTL_SECS,
+                RData::PTR(rdata::PTR(my_srv_name.clone())),
+            ));
         }
 
         for (port, addrs) in srv_map {
             let target = Name::from_str(&format!("{}-{}.local.", discoverer.peer_id, port))
                 .expect("PeerId was checked in spawn()");
-            msg.add_answer(Record::from_rdata(
+            msg.add_answer(unique_record(Record::from_rdata(
                 my_srv_name.clone(),
                 ANNOUNCE_TTL_SECS,
                 RData::SRV(rdata::SRV::new(0, 0, port, target.clone())),
-            ));
+            )));
             for addr in addrs {
                 match addr {
                     IpAddr::V4(addr) => {
-                        msg.add_additional(Record::from_rdata(
+                        msg.add_additional(unique_record(Record::from_rdata(
                             target.clone(),
                             ANNOUNCE_TTL_SECS,
                             RData::A(rdata::A::from(addr)),
-                        ));
+                        )));
                     }
                     IpAddr::V6(addr) => {
-                        msg.add_additional(Record::from_rdata(
+                        msg.add_additional(unique_record(Record::from_rdata(
                             target.clone(),
                             ANNOUNCE_TTL_SECS,
                             RData::AAAA(rdata::AAAA::from(addr)),
-                        ));
+                        )));
                     }
                 }
             }
@@ -254,7 +261,11 @@ fn make_response(discoverer: &Discoverer, service_name: &Name) -> Option<Message
                 })
                 .collect();
             let rdata = TXT::new(parts);
-            let record = Record::from_rdata(my_srv_name, ANNOUNCE_TTL_SECS, RData::TXT(rdata));
+            let record = unique_record(Record::from_rdata(
+                my_srv_name,
+                ANNOUNCE_TTL_SECS,
+                RData::TXT(rdata),
+            ));
             msg.add_answer(record);
         }
         Some(msg)
