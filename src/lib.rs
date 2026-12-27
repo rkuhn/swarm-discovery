@@ -7,7 +7,7 @@ mod sender;
 mod socket;
 mod updater;
 
-use acto::{AcTokio, ActoHandle, ActoRef, ActoRuntime, SupervisionRef, TokioJoinHandle};
+use acto::{AcTokio, ActoHandle, ActoRuntime, SupervisionRef, TokioJoinHandle};
 use hickory_proto::rr::Name;
 use socket::{SocketError, Sockets};
 use std::{
@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 use thiserror::Error;
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::mpsc};
 
 type Callback = Box<dyn FnMut(&str, &Peer) + Send + 'static>;
 
@@ -404,9 +404,18 @@ impl Discoverer {
             guardian::guardian(ctx, self, sockets, service_name)
         });
 
+        let (inputs, mut waiting) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(input) = waiting.recv().await {
+                if !me.send_wait(input).await {
+                    break;
+                }
+            }
+        });
+
         Ok(DropGuard {
             task: Some(handle),
-            aref: me,
+            inputs,
             _rt: rt,
         })
     }
@@ -418,29 +427,34 @@ impl Discoverer {
 #[must_use = "dropping this value will stop the mDNS discovery"]
 pub struct DropGuard {
     task: Option<TokioJoinHandle<()>>,
-    aref: ActoRef<guardian::Input>,
+    inputs: mpsc::UnboundedSender<guardian::Input>,
     _rt: AcTokio,
 }
 
 impl DropGuard {
+    // Nobody repeats a change, so it must not be dropped due to a full mailbox.
+    fn changes(&self, input: guardian::Input) {
+        self.inputs.send(input).ok();
+    }
+
     /// Remove all local addresses and stop advertising.
     pub fn remove_all(&self) {
-        self.aref.send(guardian::Input::RemoveAll);
+        self.changes(guardian::Input::RemoveAll);
     }
 
     /// Remove a specific port from the local addresses.
     pub fn remove_port(&self, port: u16) {
-        self.aref.send(guardian::Input::RemovePort(port));
+        self.changes(guardian::Input::RemovePort(port));
     }
 
     /// Remove a specific address from the local addresses.
     pub fn remove_addr(&self, addr: IpAddr) {
-        self.aref.send(guardian::Input::RemoveAddr(addr));
+        self.changes(guardian::Input::RemoveAddr(addr));
     }
 
     /// Add a port and addresses to the local addresses.
     pub fn add(&self, port: u16, addrs: Vec<IpAddr>) {
-        self.aref.send(guardian::Input::AddAddr(port, addrs));
+        self.changes(guardian::Input::AddAddr(port, addrs));
     }
 
     /// Sets a TXT attribute for this peer.
@@ -460,13 +474,13 @@ impl DropGuard {
         value: Option<String>,
     ) -> Result<(), TxtAttributeError> {
         validate_txt_attribute(&key, value.as_deref())?;
-        self.aref.send(guardian::Input::SetTxt(key, value));
+        self.changes(guardian::Input::SetTxt(key, value));
         Ok(())
     }
 
     /// Removes a TXT attribute.
     pub fn remove_txt_attribute(&self, key: String) {
-        self.aref.send(guardian::Input::RemoveTxt(key));
+        self.changes(guardian::Input::RemoveTxt(key));
     }
 
     /// Add a new IPv4 interface for multicast operations.
@@ -477,8 +491,7 @@ impl DropGuard {
     ///
     /// Note: This only affects IPv4. IPv6 multicast always uses the default interface.
     pub fn add_interface_v4(&self, interface: Ipv4Addr) {
-        self.aref
-            .send(guardian::Input::AddInterface(IpAddr::V4(interface)));
+        self.changes(guardian::Input::AddInterface(IpAddr::V4(interface)));
     }
 
     /// Remove an IPv4 interface from multicast operations.
@@ -487,8 +500,7 @@ impl DropGuard {
     ///
     /// Note: This only affects IPv4. IPv6 multicast always uses the default interface.
     pub fn remove_interface_v4(&self, interface: Ipv4Addr) {
-        self.aref
-            .send(guardian::Input::RemoveInterface(IpAddr::V4(interface)));
+        self.changes(guardian::Input::RemoveInterface(IpAddr::V4(interface)));
     }
 }
 
@@ -512,7 +524,6 @@ fn validate_txt_attribute(key: &str, value: Option<&str>) -> Result<(), TxtAttri
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
-    use tokio::sync::mpsc;
 
     #[tokio::test]
     async fn test_change_addresses() {
@@ -593,5 +604,44 @@ mod tests {
 
         // Stop the discoverers
         drop(guard1);
+    }
+    #[tokio::test]
+    async fn no_change_is_lost_when_many_are_made_at_once() {
+        let handle = tokio::runtime::Handle::current();
+        let lo = Ipv4Addr::LOCALHOST;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let changed = Discoverer::new("test_changes".to_string(), "changed".to_string())
+            .with_addrs(8000, vec![IpAddr::V4(lo)])
+            .with_multicast_interfaces_v4(vec![lo])
+            .with_cadence(Duration::from_millis(300))
+            .spawn(&handle)
+            .expect("Failed to spawn the changed discoverer");
+        let _seeing = Discoverer::new("test_changes".to_string(), "seeing".to_string())
+            .with_multicast_interfaces_v4(vec![lo])
+            .with_cadence(Duration::from_millis(300))
+            .with_callback(move |_, peer| {
+                tx.send(peer.clone()).ok();
+            })
+            .spawn(&handle)
+            .expect("Failed to spawn the seeing discoverer");
+
+        // more than a mailbox holds, and nothing is received meanwhile
+        for n in 0..500 {
+            changed
+                .set_txt_attribute("n".to_string(), Some(n.to_string()))
+                .unwrap();
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(peer) = rx.recv().await {
+                if peer.txt_attribute("n") == Some(Some("499")) {
+                    return;
+                }
+            }
+            panic!("discovery stopped");
+        })
+        .await
+        .expect("the last change was lost");
     }
 }

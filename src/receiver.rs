@@ -4,30 +4,34 @@ use hickory_proto::{
     op::Message,
     rr::{DNSClass, Name, RData, RecordType},
 };
-use std::{collections::BTreeMap, net::IpAddr, str::FromStr, sync::Arc, time::Instant};
-use thiserror::Error;
+use std::{
+    collections::BTreeMap,
+    net::IpAddr,
+    str::FromStr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::net::UdpSocket;
 
-/// Errors that can occur when receiving on the socket.
-#[derive(Debug, Error)]
-#[error("Could not receive from the socket")]
-pub struct ReceiverError {
-    #[from]
-    source: std::io::Error,
-}
+const PAUSE_AFTER_ERROR: Duration = Duration::from_millis(100);
 
 pub async fn receiver(
     _ctx: ActoCell<(), impl ActoRuntime>,
     service_name: Name,
     socket: Arc<UdpSocket>,
     target: ActoRef<MdnsMsg>,
-) -> Result<(), ReceiverError> {
+) {
     let mut buf = [0; 1472];
     loop {
-        let (len, addr) = socket
-            .recv_from(&mut buf)
-            .await
-            .map_err(ReceiverError::from)?;
+        let (len, addr) = match socket.recv_from(&mut buf).await {
+            Ok(received) => received,
+            Err(e) => {
+                // one failure, like a packet that is too large on Windows, must not end the discovery
+                tracing::debug!("error receiving mDNS packet: {}", e);
+                tokio::time::sleep(PAUSE_AFTER_ERROR).await;
+                continue;
+            }
+        };
         let msg = &buf[..len];
         tracing::trace!("received {} bytes from {}", len, addr);
         if let Some(msg) = handle_msg(msg, &service_name, addr.ip()) {
@@ -175,5 +179,89 @@ fn handle_msg(buf: &[u8], service_name: &Name, addr: IpAddr) -> Option<MdnsMsg> 
         };
         ret.insert(peer_id, peer);
     }
+    if ret.is_empty() {
+        // responses of other services would only fill up the mailbox of the sender
+        return None;
+    }
     Some(MdnsMsg::Response(ret))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{handle_msg, receiver};
+    use crate::sender::MdnsMsg;
+    use acto::{AcTokio, AcTokioRuntime, ActoCell, ActoHandle, ActoInput, ActoRuntime};
+    use hickory_proto::{
+        op::{Message, MessageType, OpCode},
+        rr::{
+            rdata::{A, SRV},
+            Name, RData, Record,
+        },
+    };
+    use std::{net::Ipv4Addr, str::FromStr, sync::Arc, time::Duration};
+    use tokio::net::UdpSocket;
+
+    fn response(service: &str) -> Vec<u8> {
+        let target = Name::from_str("peer-1234.local.").unwrap();
+        let mut msg = Message::new(0, MessageType::Response, OpCode::Query);
+        msg.add_answer(Record::from_rdata(
+            Name::from_str(&format!("peer.{service}")).unwrap(),
+            120,
+            RData::SRV(SRV::new(0, 0, 1234, target.clone())),
+        ));
+        msg.add_additional(Record::from_rdata(
+            target,
+            120,
+            RData::A(A::from(Ipv4Addr::LOCALHOST)),
+        ));
+        msg.to_vec().unwrap()
+    }
+
+    #[test]
+    fn responses_of_other_services_are_ignored() {
+        let mine = Name::from_str("_mine._udp.local.").unwrap();
+        let handle = |buf: &[u8]| handle_msg(buf, &mine, Ipv4Addr::LOCALHOST.into());
+
+        let Some(MdnsMsg::Response(peers)) = handle(&response("_mine._udp.local.")) else {
+            panic!("own response was ignored");
+        };
+        assert!(peers.contains_key("peer"));
+        assert!(handle(&response("_other._udp.local.")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn receiving_goes_on_after_an_error() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (here, there) = (socket.local_addr().unwrap(), other.local_addr().unwrap());
+        // nobody listens there now, so the next receive says that the connection was refused
+        drop(other);
+        socket.connect(there).await.unwrap();
+        socket.send(b"anybody?").await.unwrap();
+
+        let runtime = AcTokio::from_handle("receiver-test", tokio::runtime::Handle::current());
+        let target = runtime.spawn_actor(
+            "target",
+            |mut ctx: ActoCell<MdnsMsg, AcTokioRuntime>| async move {
+                matches!(ctx.recv().await, ActoInput::Message(MdnsMsg::Response(_)))
+            },
+        );
+        let mine = Name::from_str("_mine._udp.local.").unwrap();
+        let _receiver = runtime.spawn_actor("receiver", move |ctx| {
+            receiver(ctx, mine, Arc::new(socket), target.me)
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let other = UdpSocket::bind(there).await.unwrap();
+        other
+            .send_to(&response("_mine._udp.local."), here)
+            .await
+            .unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(5), target.handle.join())
+            .await
+            .expect("nothing was received after the error")
+            .expect("target panicked");
+        assert!(received);
+    }
 }
