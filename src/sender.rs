@@ -259,8 +259,8 @@ fn make_response(discoverer: &Discoverer, service_name: &Name) -> Option<Message
                         })
                     }
                 })
-                .collect();
-            let rdata = TXT::new(parts);
+                .map(|s| s.into_bytes());
+            let rdata = TXT::try_new(parts).ok()?;
             let record = unique_record(Record::from_rdata(
                 my_srv_name,
                 ANNOUNCE_TTL_SECS,
