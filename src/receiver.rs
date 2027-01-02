@@ -4,16 +4,25 @@ use hickory_proto::{
     op::Message,
     rr::{DNSClass, Name, RData, RecordType},
 };
-use std::{collections::BTreeMap, net::IpAddr, str::FromStr, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    io,
+    net::IpAddr,
+    str::FromStr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use thiserror::Error;
 use tokio::net::UdpSocket;
+
+const PAUSE_AFTER_ERROR: Duration = Duration::from_millis(100);
 
 /// Errors that can occur when receiving on the socket.
 #[derive(Debug, Error)]
 #[error("Could not receive from the socket")]
 pub struct ReceiverError {
     #[from]
-    source: std::io::Error,
+    source: io::Error,
 }
 
 pub async fn receiver(
@@ -24,10 +33,19 @@ pub async fn receiver(
 ) -> Result<(), ReceiverError> {
     let mut buf = [0; 1472];
     loop {
-        let (len, addr) = socket
-            .recv_from(&mut buf)
-            .await
-            .map_err(ReceiverError::from)?;
+        let (len, addr) = match socket.recv_from(&mut buf).await {
+            Ok(received) => received,
+            Err(e) if is_transient_recv_error(&e) => {
+                // one failure, like a packet that is too large on Windows, must not end the discovery
+                tracing::debug!("error receiving mDNS packet: {}", e);
+                tokio::time::sleep(PAUSE_AFTER_ERROR).await;
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!("error receiving mDNS packet: {}", e);
+                return Err(e.into());
+            }
+        };
         let msg = &buf[..len];
         tracing::trace!("received {} bytes from {}", len, addr);
         if let Some(msg) = handle_msg(msg, &service_name, addr.ip()) {
@@ -192,29 +210,176 @@ fn handle_msg(buf: &[u8], service_name: &Name, addr: IpAddr) -> Option<MdnsMsg> 
         };
         ret.insert(peer_id, peer);
     }
+    if ret.is_empty() {
+        // responses of other services would only fill up the mailbox of the sender
+        return None;
+    }
     Some(MdnsMsg::Response(ret))
+}
+
+fn is_transient_recv_error(error: &io::Error) -> bool {
+    if is_message_too_long(error) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown
+    )
+}
+
+fn is_message_too_long(error: &io::Error) -> bool {
+    let Some(code) = error.raw_os_error() else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        // Winsock reports an oversized datagram as WSAEMSGSIZE. Current Rust
+        // leaves that uncategorized; a later mapping to InvalidInput still
+        // keeps the raw code.
+        code == 10040
+    }
+    #[cfg(unix)]
+    {
+        code == libc::EMSGSIZE
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = code;
+        false
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::handle_msg;
+    use super::{handle_msg, is_transient_recv_error, receiver};
     use crate::sender::MdnsMsg;
+    use acto::{AcTokio, AcTokioRuntime, ActoCell, ActoHandle, ActoInput, ActoRuntime};
     use hickory_proto::{
         op::{Message, MessageType, OpCode},
         rr::{
-            rdata::{self, TXT},
+            rdata::{self, A, SRV, TXT},
             Name, RData, Record,
         },
         serialize::binary::BinEncodable,
     };
     use std::{
+        io::{Error, ErrorKind},
         net::{IpAddr, Ipv4Addr},
         str::FromStr,
+        sync::Arc,
+        time::Duration,
     };
+    use tokio::net::UdpSocket;
+
+    fn response(service: &str) -> Vec<u8> {
+        let target = Name::from_str("peer-1234.local.").unwrap();
+        let mut msg = Message::new(0, MessageType::Response, OpCode::Query);
+        msg.add_answer(Record::from_rdata(
+            Name::from_str(&format!("peer.{service}")).unwrap(),
+            120,
+            RData::SRV(SRV::new(0, 0, 1234, target.clone())),
+        ));
+        msg.add_additional(Record::from_rdata(
+            target,
+            120,
+            RData::A(A::from(Ipv4Addr::LOCALHOST)),
+        ));
+        msg.to_vec().unwrap()
+    }
 
     fn cache_flush_record(mut record: Record) -> Record {
         record.mdns_cache_flush = true;
         record
+    }
+
+    #[test]
+    fn responses_of_other_services_are_ignored() {
+        let mine = Name::from_str("_mine._udp.local.").unwrap();
+        let handle = |buf: &[u8]| handle_msg(buf, &mine, Ipv4Addr::LOCALHOST.into());
+
+        let Some(MdnsMsg::Response(peers)) = handle(&response("_mine._udp.local.")) else {
+            panic!("own response was ignored");
+        };
+        assert!(peers.contains_key("peer"));
+        assert!(handle(&response("_other._udp.local.")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn receiving_goes_on_after_an_error() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let other = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (here, there) = (socket.local_addr().unwrap(), other.local_addr().unwrap());
+        // nobody listens there now, so the next receive says that the connection was refused
+        drop(other);
+        socket.connect(there).await.unwrap();
+        socket.send(b"anybody?").await.unwrap();
+
+        let runtime = AcTokio::from_handle("receiver-test", tokio::runtime::Handle::current());
+        let target = runtime.spawn_actor(
+            "target",
+            |mut ctx: ActoCell<MdnsMsg, AcTokioRuntime>| async move {
+                matches!(ctx.recv().await, ActoInput::Message(MdnsMsg::Response(_)))
+            },
+        );
+        let mine = Name::from_str("_mine._udp.local.").unwrap();
+        let _receiver = runtime.spawn_actor("receiver", move |ctx| {
+            receiver(ctx, mine, Arc::new(socket), target.me)
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let other = UdpSocket::bind(there).await.unwrap();
+        other
+            .send_to(&response("_mine._udp.local."), here)
+            .await
+            .unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(5), target.handle.join())
+            .await
+            .expect("nothing was received after the error")
+            .expect("target panicked");
+        assert!(received);
+    }
+
+    #[test]
+    fn transient_receive_errors_are_retried() {
+        assert!(is_transient_recv_error(&Error::from(
+            ErrorKind::ConnectionRefused
+        )));
+        assert!(is_transient_recv_error(&Error::from(
+            ErrorKind::ConnectionReset
+        )));
+        assert!(is_transient_recv_error(&Error::from(
+            ErrorKind::Interrupted
+        )));
+        #[cfg(windows)]
+        assert!(is_transient_recv_error(&Error::from_raw_os_error(10040)));
+        #[cfg(unix)]
+        assert!(is_transient_recv_error(&Error::from_raw_os_error(
+            libc::EMSGSIZE
+        )));
+    }
+
+    #[test]
+    fn permanent_receive_errors_stop_the_receiver() {
+        assert!(!is_transient_recv_error(&Error::from(
+            ErrorKind::NotConnected
+        )));
+        assert!(!is_transient_recv_error(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
+        assert!(!is_transient_recv_error(&Error::from(
+            ErrorKind::InvalidInput
+        )));
+        #[cfg(unix)]
+        assert!(!is_transient_recv_error(&Error::from_raw_os_error(9)));
     }
 
     #[test]
@@ -281,10 +446,11 @@ mod tests {
         )));
 
         let bytes = msg.to_bytes().unwrap();
-        let Some(MdnsMsg::Response(peers)) = handle_msg(&bytes, &service_name, IpAddr::V4(ip))
-        else {
-            panic!("expected MdnsMsg::Response");
-        };
-        assert!(!peers.contains_key("peer-bye"));
+        // A goodbye that leaves no peer is an empty response, which is not forwarded.
+        match handle_msg(&bytes, &service_name, IpAddr::V4(ip)) {
+            None => {}
+            Some(MdnsMsg::Response(peers)) => assert!(!peers.contains_key("peer-bye")),
+            Some(_) => panic!("goodbye produced a non-response message"),
+        }
     }
 }

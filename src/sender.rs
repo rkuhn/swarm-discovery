@@ -42,6 +42,13 @@ pub enum MdnsMsg {
     Update(guardian::Input),
 }
 
+// The next timeout is only scheduled once this one was received, so it must not be dropped due to a full
+// mailbox: the sender would never query nor respond again.
+async fn timeout_after(delay: Duration, me: ActoRef<MdnsMsg>, count: usize) {
+    tokio::time::sleep(delay).await;
+    me.send_wait(MdnsMsg::Timeout(count)).await;
+}
+
 pub async fn sender(
     mut ctx: ActoCell<MdnsMsg, AcTokioRuntime>,
     sockets: Sockets,
@@ -75,8 +82,7 @@ pub async fn sender(
             let millionth = rng().random_range(0..1_000_000);
             let delay = tau + interval / 1_000_000 * millionth;
             tracing::debug!(?delay, "waiting for query");
-            tokio::time::sleep(delay).await;
-            me.send(MdnsMsg::Timeout(timeout_count));
+            timeout_after(delay, me, timeout_count).await;
         });
 
         let mode = loop {
@@ -128,8 +134,7 @@ pub async fn sender(
             let mut delay = interval / 1_000_000 * millionth;
             delay += extra_delay;
             tracing::debug!(?delay, "waiting to respond");
-            tokio::time::sleep(delay).await;
-            me.send(MdnsMsg::Timeout(timeout_count));
+            timeout_after(delay, me, timeout_count).await;
         });
 
         let mut response_count = 0;
@@ -333,5 +338,44 @@ fn update_response(
             // Interface changes don't affect the response content
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{timeout_after, MdnsMsg};
+    use acto::{AcTokio, AcTokioRuntime, ActoCell, ActoHandle, ActoInput, ActoRuntime};
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn timeout_arrives_although_the_mailbox_was_full() {
+        let runtime = AcTokio::from_handle("timeout-test", tokio::runtime::Handle::current());
+        let (go, gone) = oneshot::channel::<()>();
+        let actor = runtime.spawn_actor(
+            "sender",
+            move |mut ctx: ActoCell<MdnsMsg, AcTokioRuntime>| async move {
+                gone.await.unwrap();
+                while let ActoInput::Message(msg) = ctx.recv().await {
+                    if let MdnsMsg::Timeout(count) = msg {
+                        return count;
+                    }
+                }
+                panic!("timeout was dropped");
+            },
+        );
+
+        while actor.me.send(MdnsMsg::QueryV4) {}
+        let timeout = tokio::spawn(timeout_after(Duration::ZERO, actor.me.clone(), 7));
+        drop(actor.me);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        go.send(()).unwrap();
+
+        let count = tokio::time::timeout(Duration::from_secs(1), actor.handle.join())
+            .await
+            .expect("actor did not terminate")
+            .expect("actor panicked");
+        assert_eq!(count, 7);
+        timeout.await.unwrap();
     }
 }

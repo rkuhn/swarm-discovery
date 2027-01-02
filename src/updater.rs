@@ -42,7 +42,7 @@ pub async fn updater(
                     callback(&id, &peer);
                     if peers.insert(id, peer).is_none() {
                         for sub in &subscribers {
-                            sub.send(peers.len());
+                            sub.send_wait(peers.len()).await;
                         }
                     }
                 }
@@ -77,7 +77,7 @@ pub async fn updater(
                     keep
                 });
                 for sub in &subscribers {
-                    sub.send(peers.len());
+                    sub.send_wait(peers.len()).await;
                 }
             }
             Input::SizeSubscription(sub) => {
@@ -89,9 +89,13 @@ pub async fn updater(
 
 #[cfg(test)]
 mod tests {
-    use super::{schedule_gc, Input};
+    use super::{schedule_gc, updater, Input};
+    use crate::Peer;
     use acto::{AcTokio, AcTokioRuntime, ActoCell, ActoHandle, ActoInput, ActoRuntime};
-    use std::time::Duration;
+    use std::{
+        collections::BTreeMap,
+        time::{Duration, Instant},
+    };
     use tokio::{sync::mpsc, time::timeout};
 
     #[tokio::test]
@@ -123,5 +127,54 @@ mod tests {
         )
         .await
         .expect("GC kept retrying after actor termination");
+    }
+
+    #[tokio::test]
+    async fn sizes_arrive_although_the_mailbox_was_full() {
+        const FILLS: usize = 7;
+        let runtime = AcTokio::from_handle("size-test", tokio::runtime::Handle::current());
+        let (go, mut goes) = mpsc::unbounded_channel::<usize>();
+        let (seen, mut sees) = mpsc::unbounded_channel::<usize>();
+        // it reads nothing until it is told which size to read up to
+        let subscriber = runtime.spawn_actor(
+            "subscriber",
+            move |mut ctx: ActoCell<usize, AcTokioRuntime>| async move {
+                while let Some(wanted) = goes.recv().await {
+                    while let ActoInput::Message(size) = ctx.recv().await {
+                        if size == wanted {
+                            break;
+                        }
+                    }
+                    seen.send(wanted).unwrap();
+                }
+            },
+        );
+        while subscriber.me.send(FILLS) {}
+
+        // a peer is taken for gone after three times this
+        let tau = Duration::from_millis(50);
+        let updater = runtime.spawn_actor("updater", move |ctx| {
+            updater(ctx, tau, 1.0, Box::new(|_, _| {}))
+        });
+        updater
+            .me
+            .send(Input::SizeSubscription(subscriber.me.clone()));
+        // it is gone while the mailbox is full for the second time
+        let peer = Peer {
+            addrs: vec![],
+            last_seen: Instant::now() + tau * 14,
+            txt: Default::default(),
+        };
+        updater
+            .me
+            .send(Input::Peers(BTreeMap::from([("peer".to_string(), peer)])));
+
+        for size in [1, 0] {
+            while subscriber.me.send(FILLS) {}
+            tokio::time::sleep(tau * 10).await;
+            go.send(size).unwrap();
+            let arrived = timeout(Duration::from_secs(5), sees.recv()).await;
+            assert_eq!(arrived, Ok(Some(size)), "size {size} did not arrive");
+        }
     }
 }
