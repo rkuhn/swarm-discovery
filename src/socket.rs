@@ -82,6 +82,12 @@ pub enum SocketError {
         #[source]
         source: std::io::Error,
     },
+    #[error("{domain}: error connecting the socket to the multicast group")]
+    Connect {
+        domain: IP,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("{domain}: error setting the socket to non-blocking mode")]
     SetNonBlocking {
         domain: IP,
@@ -160,8 +166,7 @@ pub fn socket_v4(interface_addr: Option<Ipv4Addr>) -> Result<UdpSocket, SocketEr
     // paper over this on Linux when another membership exists, but that
     // socket option is Linux-only; on macOS and other BSD-derived systems
     // reception from non-default interfaces does not work. The per-interface
-    // sockets cannot take over reception either: they are bound to a unicast
-    // address and therefore never match multicast-destined packets. Reception
+    // sockets cannot take over reception either: they only send. Reception
     // on further interfaces is instead set up by
     // `Sockets::join_group_on_main_v4`, which joins the group per interface on
     // this main wildcard socket.
@@ -193,6 +198,19 @@ pub fn socket_v4(interface_addr: Option<Ipv4Addr>) -> Result<UdpSocket, SocketEr
         socket
             .set_multicast_if_v4(&addr)
             .map_err(|source| SocketError::SetMulticastIf {
+                domain: IP::Ipv4,
+                source,
+            })?;
+        // An interface socket only sends. Bound to the interface's unicast
+        // address, it is the closest match for a unicast datagram to that
+        // address on port 5353, such as a responder's reply to a QU question
+        // asked by the system's own mDNS resolver, which would then never see
+        // it. Connected to the group, it receives only datagrams from the
+        // group's address, which none are, and the rest go to the wildcard
+        // sockets.
+        socket
+            .connect(&SocketAddrV4::new(MDNS_IPV4, MDNS_PORT).into())
+            .map_err(|source| SocketError::Connect {
                 domain: IP::Ipv4,
                 source,
             })?;
@@ -378,8 +396,7 @@ impl Sockets {
     /// arriving on other interfaces is not delivered to it (except on
     /// platforms with `IP_MULTICAST_ALL` semantics and an existing
     /// system-wide membership). The per-interface sockets cannot take over
-    /// reception either, because they are bound to a unicast address and
-    /// therefore never match multicast-destined packets. Joining the group
+    /// reception either, because they only send. Joining the group
     /// per interface on the wildcard socket makes reception work on all
     /// interfaces.
     fn join_group_on_main_v4(&self, addr: Ipv4Addr) {
@@ -448,15 +465,6 @@ impl Sockets {
             true
         } else {
             false
-        }
-    }
-
-    /// Get the socket for a specific IPv4 interface
-    pub fn get_interface_socket_v4(&self, addr: Ipv4Addr) -> Option<Arc<UdpSocket>> {
-        let interfaces = self.interface_sockets_v4.read().unwrap();
-        match interfaces.get(&addr) {
-            Some(sock) => Some(Arc::clone(sock)),
-            None => None,
         }
     }
 
@@ -535,7 +543,7 @@ impl Sockets {
         // Send on all IPv4 interface-specific sockets
         let interfaces = self.interface_sockets_v4.read().unwrap().clone();
         for (addr, socket) in interfaces.iter() {
-            if let Err(e) = socket.send_to(bytes, (MDNS_IPV4, MDNS_PORT)).await {
+            if let Err(e) = socket.send(bytes).await {
                 if self.send_failures_v4.failed(*addr, &e) {
                     tracing::error!(
                         "error sending mDNS on interface {}: {} (not repeated while it persists)",
@@ -576,8 +584,8 @@ pub enum Mode {
 
 #[cfg(test)]
 mod tests {
-    use super::SendFailures;
-    use std::{io, net::Ipv4Addr};
+    use super::{socket_v4, SendFailures, MDNS_PORT};
+    use std::{io, net::Ipv4Addr, time::Duration};
 
     #[test]
     fn repeated_send_failures_are_reported_once() {
@@ -602,5 +610,21 @@ mod tests {
         let error = io::Error::from_raw_os_error(126);
         assert!(failures.failed(Ipv4Addr::new(10, 0, 0, 1), &error));
         assert!(failures.failed(Ipv4Addr::new(10, 0, 0, 2), &error));
+    }
+
+    #[tokio::test]
+    async fn interface_socket_leaves_unicast_to_others() {
+        let iface = Ipv4Addr::LOCALHOST;
+        let socket = socket_v4(Some(iface)).unwrap();
+        let peer = std::net::UdpSocket::bind((iface, 0)).unwrap();
+        peer.send_to(b"reply to a QU question", (iface, MDNS_PORT))
+            .unwrap();
+        let mut buf = [0; 64];
+        let received =
+            tokio::time::timeout(Duration::from_millis(300), socket.recv(&mut buf)).await;
+        assert!(
+            received.is_err(),
+            "the interface socket took a unicast datagram"
+        );
     }
 }
