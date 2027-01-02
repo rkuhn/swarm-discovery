@@ -1,5 +1,5 @@
 use crate::{
-    receiver::receiver,
+    receiver::{receiver, ReceiverError},
     sender::{self, sender},
     socket::Sockets,
     updater::updater,
@@ -21,7 +21,7 @@ pub enum Input {
 }
 
 pub async fn guardian(
-    mut ctx: ActoCell<Input, AcTokioRuntime>,
+    mut ctx: ActoCell<Input, AcTokioRuntime, Result<(), ReceiverError>>,
     mut discoverer: Discoverer,
     sockets: Sockets,
     service_name: Name,
@@ -29,13 +29,19 @@ pub async fn guardian(
     let callback = replace(&mut discoverer.callback, Box::new(|_, _| {}));
     let tau = discoverer.tau;
     let phi = discoverer.phi;
-    let upd_ref = ctx.spawn_supervised("updater", move |ctx| updater(ctx, tau, phi, callback));
+    let upd_ref = ctx.supervise(
+        ctx.spawn("updater", move |ctx| updater(ctx, tau, phi, callback))
+            .map_handle(Ok),
+    );
 
     let sockets2 = sockets.clone();
     let sn = service_name.clone();
-    let snd_ref = ctx.spawn_supervised("sender", move |ctx| {
-        sender(ctx, sockets, upd_ref, discoverer, sn)
-    });
+    let snd_ref = ctx.supervise(
+        ctx.spawn("sender", move |ctx| {
+            sender(ctx, sockets, upd_ref, discoverer, sn)
+        })
+        .map_handle(Ok),
+    );
 
     if let Some(v4) = sockets2.v4() {
         let service_name = service_name.clone();
@@ -60,7 +66,10 @@ pub async fn guardian(
             ActoInput::NoMoreSenders => {}
             ActoInput::Supervision { id, name, result } => {
                 match result {
-                    Ok(()) => tracing::warn!("actor {:?} ({}) stopped", id, name),
+                    Ok(Ok(_)) => tracing::warn!("actor {:?} ({}) stopped", id, name),
+                    Ok(Err(e)) => {
+                        tracing::warn!("actor {:?} ({}) failed: {}", id, name, e)
+                    }
                     Err(e) => {
                         tracing::warn!("actor {:?} ({}) aborted: {}", id, name, e);
                     }

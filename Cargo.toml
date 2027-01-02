@@ -24,6 +24,9 @@ tokio = { version = "1.49.0", features = ["macros", "net", "rt", "sync", "time"]
 thiserror = "2"
 tracing = "0.1.44"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tokio = { version = "1.49.0", features = ["rt-multi-thread"] }
 if-addrs = "0.14.0"

@@ -6,30 +6,44 @@ use hickory_proto::{
 };
 use std::{
     collections::BTreeMap,
+    io,
     net::IpAddr,
     str::FromStr,
     sync::Arc,
     time::{Duration, Instant},
 };
+use thiserror::Error;
 use tokio::net::UdpSocket;
 
 const PAUSE_AFTER_ERROR: Duration = Duration::from_millis(100);
+
+/// Errors that can occur when receiving on the socket.
+#[derive(Debug, Error)]
+#[error("Could not receive from the socket")]
+pub struct ReceiverError {
+    #[from]
+    source: io::Error,
+}
 
 pub async fn receiver(
     _ctx: ActoCell<(), impl ActoRuntime>,
     service_name: Name,
     socket: Arc<UdpSocket>,
     target: ActoRef<MdnsMsg>,
-) {
+) -> Result<(), ReceiverError> {
     let mut buf = [0; 1472];
     loop {
         let (len, addr) = match socket.recv_from(&mut buf).await {
             Ok(received) => received,
-            Err(e) => {
+            Err(e) if is_transient_recv_error(&e) => {
                 // one failure, like a packet that is too large on Windows, must not end the discovery
                 tracing::debug!("error receiving mDNS packet: {}", e);
                 tokio::time::sleep(PAUSE_AFTER_ERROR).await;
                 continue;
+            }
+            Err(e) => {
+                tracing::warn!("error receiving mDNS packet: {}", e);
+                return Err(e.into());
             }
         };
         let msg = &buf[..len];
@@ -203,9 +217,49 @@ fn handle_msg(buf: &[u8], service_name: &Name, addr: IpAddr) -> Option<MdnsMsg> 
     Some(MdnsMsg::Response(ret))
 }
 
+fn is_transient_recv_error(error: &io::Error) -> bool {
+    if is_message_too_long(error) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown
+    )
+}
+
+fn is_message_too_long(error: &io::Error) -> bool {
+    let Some(code) = error.raw_os_error() else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        // Winsock reports an oversized datagram as WSAEMSGSIZE. Current Rust
+        // leaves that uncategorized; a later mapping to InvalidInput still
+        // keeps the raw code.
+        code == 10040
+    }
+    #[cfg(unix)]
+    {
+        code == libc::EMSGSIZE
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = code;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{handle_msg, receiver};
+    use super::{handle_msg, is_transient_recv_error, receiver};
     use crate::sender::MdnsMsg;
     use acto::{AcTokio, AcTokioRuntime, ActoCell, ActoHandle, ActoInput, ActoRuntime};
     use hickory_proto::{
@@ -217,6 +271,7 @@ mod tests {
         serialize::binary::BinEncodable,
     };
     use std::{
+        io::{Error, ErrorKind},
         net::{IpAddr, Ipv4Addr},
         str::FromStr,
         sync::Arc,
@@ -291,6 +346,40 @@ mod tests {
             .expect("nothing was received after the error")
             .expect("target panicked");
         assert!(received);
+    }
+
+    #[test]
+    fn transient_receive_errors_are_retried() {
+        assert!(is_transient_recv_error(&Error::from(
+            ErrorKind::ConnectionRefused
+        )));
+        assert!(is_transient_recv_error(&Error::from(
+            ErrorKind::ConnectionReset
+        )));
+        assert!(is_transient_recv_error(&Error::from(
+            ErrorKind::Interrupted
+        )));
+        #[cfg(windows)]
+        assert!(is_transient_recv_error(&Error::from_raw_os_error(10040)));
+        #[cfg(unix)]
+        assert!(is_transient_recv_error(&Error::from_raw_os_error(
+            libc::EMSGSIZE
+        )));
+    }
+
+    #[test]
+    fn permanent_receive_errors_stop_the_receiver() {
+        assert!(!is_transient_recv_error(&Error::from(
+            ErrorKind::NotConnected
+        )));
+        assert!(!is_transient_recv_error(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
+        assert!(!is_transient_recv_error(&Error::from(
+            ErrorKind::InvalidInput
+        )));
+        #[cfg(unix)]
+        assert!(!is_transient_recv_error(&Error::from_raw_os_error(9)));
     }
 
     #[test]
